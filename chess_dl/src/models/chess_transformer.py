@@ -1,6 +1,10 @@
+import math
+
 import torch
 import torch.nn as nn
-import math
+
+from ..training.train_utils import POLICY_SIZE
+
 
 class PositionalEncoding(nn.Module):
     def __init__(self, d_model, max_len=64):  # 64 squares on chess board
@@ -18,7 +22,7 @@ class PositionalEncoding(nn.Module):
 class ChessTransformerBlock(nn.Module):
     def __init__(self, d_model=512, nhead=8, dim_feedforward=2048, dropout=0.1):
         super().__init__()
-        self.self_attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout)
+        self.self_attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout, batch_first=True)
         self.feed_forward = nn.Sequential(
             nn.Linear(d_model, dim_feedforward),
             nn.ReLU(),
@@ -30,7 +34,7 @@ class ChessTransformerBlock(nn.Module):
         self.dropout = nn.Dropout(dropout)
 
     def forward(self, x):
-        attn_output, _ = self.self_attn(x, x, x)
+        attn_output, _ = self.self_attn(x, x, x, need_weights=False)
         x = x + self.dropout(attn_output)
         x = self.norm1(x)
         
@@ -58,7 +62,7 @@ class ChessTransformer(nn.Module):
             nn.Linear(d_model * 64, 1024),
             nn.ReLU(),
             nn.Dropout(dropout),
-            nn.Linear(1024, 4672)  # Maximum possible moves in chess
+            nn.Linear(1024, POLICY_SIZE)
         )
         
         # Value head (evaluating positions)
@@ -93,12 +97,11 @@ class ChessTransformer(nn.Module):
         
         return policy_output, value_output
 
-def create_chess_transformer():
-    model = ChessTransformer(
-        d_model=512,
+def create_chess_transformer(d_model=128, num_layers=4):
+    return ChessTransformer(
+        d_model=d_model,
         nhead=8,
-        num_layers=6,
-        dim_feedforward=2048,
-        dropout=0.1
+        num_layers=num_layers,
+        dim_feedforward=4 * d_model,
+        dropout=0.0
     )
-    return model

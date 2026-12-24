@@ -1,112 +1,113 @@
-import torch
+"""Games of the model against itself or against a simple player, many at the same time."""
+import random
+from dataclasses import dataclass
+from typing import Callable, List, Optional
+
 import chess
-import numpy as np
-from typing import Tuple, List
-from ..models.chess_transformer import ChessTransformer
-from .train_utils import board_to_tensor, legal_moves_mask, move_to_index, index_to_move
+import torch
 
-class SelfPlayAgent:
-    def __init__(self, model: ChessTransformer, device: torch.device, temperature: float = 1.0):
-        self.model = model
-        self.device = device
-        self.temperature = temperature
-        
-    def select_move(self, board: chess.Board) -> Tuple[chess.Move, float]:
-        """Select a move using the model and return the move and its value."""
-        state = board_to_tensor(board).unsqueeze(0).to(self.device)
-        legal_moves = list(board.legal_moves)
-        
-        if not legal_moves:
-            return None, 0.0
-            
-        # Create mask for legal moves
-        mask = torch.zeros(4672).to(self.device)
-        for move in legal_moves:
-            mask[move_to_index(move)] = 1
-            
-        with torch.no_grad():
-            policy_logits, value = self.model(state)
-            policy_logits = policy_logits.squeeze(0)
-            
-            # Apply mask and temperature
-            policy_logits = policy_logits * mask  # Zero out illegal moves
-            policy_logits = policy_logits / self.temperature
-            
-            # Handle case where all moves are masked
-            if torch.max(policy_logits) == float('-inf') or torch.max(policy_logits) == 0:
-                # If no legal moves found in policy, choose randomly from legal moves
-                move = np.random.choice(legal_moves)
-                return move, value.item()
-            
-            policy_probs = torch.softmax(policy_logits, dim=0)
-            
-            # Get only legal moves probabilities
-            legal_moves_indices = [move_to_index(move) for move in legal_moves]
-            legal_probs = policy_probs[legal_moves_indices]
-            
-            # Normalize probabilities
-            legal_probs = legal_probs / legal_probs.sum()
-            
-            # Sample move from legal moves
-            try:
-                move_idx = np.random.choice(len(legal_moves), p=legal_probs.cpu().numpy())
-                move = legal_moves[move_idx]
-            except:
-                # Fallback to random legal move if sampling fails
-                move = np.random.choice(legal_moves)
-            
-        return move, value.item()
+from .train_utils import board_to_tensor, index_to_move, legal_moves_mask
 
-def play_game(agent: SelfPlayAgent) -> List[Tuple[torch.Tensor, torch.Tensor, float]]:
-    """Play a complete game of chess using self-play."""
-    board = chess.Board()
-    game_history = []
-    
-    while not board.is_game_over():
-        state = board_to_tensor(board)
-        move, value = agent.select_move(board)
-        
-        if move is None:  # No legal moves available
-            break
-            
-        # Store state and move
-        policy = torch.zeros(4672)
-        policy[move_to_index(move)] = 1
-        game_history.append((state, policy, value))
-        
-        # Make move
-        board.push(move)
-        
-        # Break if game is too long
-        if len(game_history) > 200:  # Prevent infinite games
-            break
-    
-    # Get game result
-    if board.is_checkmate():
-        final_value = -1 if board.turn else 1
-    elif board.is_stalemate() or board.is_insufficient_material() or board.is_fifty_moves() or board.is_repetition():
-        final_value = 0
+PIECE_VALUE = {chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3, chess.ROOK: 5, chess.QUEEN: 9}
+Player = Callable[[chess.Board], chess.Move]
+
+
+@dataclass
+class Step:
+    """One decision of the model. `result` is the end of the game for the player who moved."""
+
+    state: torch.Tensor
+    legal: torch.Tensor
+    action: int
+    turn: bool
+    log_prob: float
+    value: float
+    result: float = 0.0
+
+
+def random_player(board: chess.Board) -> chess.Move:
+    return random.choice(list(board.legal_moves))
+
+
+def capture_player(board: chess.Board) -> chess.Move:
+    """Takes the most valuable piece it can, otherwise plays at random."""
+    def gain(move: chess.Move) -> float:
+        piece = board.piece_type_at(move.to_square)
+        return PIECE_VALUE.get(piece, 0) + random.random() / 2
+    return max(board.legal_moves, key=gain)
+
+
+def material(board: chess.Board) -> int:
+    """White pieces minus black pieces."""
+    return sum(value * (len(board.pieces(kind, chess.WHITE)) - len(board.pieces(kind, chess.BLACK)))
+               for kind, value in PIECE_VALUE.items())
+
+
+def result_for_white(board: chess.Board) -> float:
+    """1, 0 or -1 for a finished game. A game that was cut counts at most half, by material."""
+    outcome = board.outcome(claim_draw=True)
+    if outcome is None:
+        return max(-0.5, min(0.5, material(board) / 20))
+    return 0.0 if outcome.winner is None else 1.0 if outcome.winner == chess.WHITE else -1.0
+
+
+@torch.no_grad()
+def choose_moves(model, boards: List[chess.Board], device, temperature: float):
+    """One step for each board. Temperature 0 takes the best move."""
+    states = torch.stack([board_to_tensor(b) for b in boards])
+    legal = torch.stack([legal_moves_mask(b) for b in boards])
+    logits, values = model(states.to(device))
+    logits = logits.masked_fill(~legal.to(device), float("-inf"))
+    if temperature == 0:
+        actions = logits.argmax(1)
     else:
-        final_value = 0
-    
-    # Update values based on game result
-    for i in range(len(game_history)):
-        state, policy, _ = game_history[i]
-        adjusted_value = final_value * (-1 if i % 2 == 1 else 1)
-        game_history[i] = (state, policy, adjusted_value)
-    
-    return game_history
+        actions = torch.multinomial((logits / temperature).softmax(1), 1).squeeze(1)
+    log_probs = logits.log_softmax(1).gather(1, actions[:, None]).squeeze(1)
+    return [Step(*row) for row in zip(states, legal, actions.tolist(), [b.turn for b in boards],
+                                      log_probs.tolist(), values.squeeze(1).tolist())]
 
-def self_play_iteration(model: ChessTransformer, 
-                       device: torch.device,
-                       num_games: int = 100,
-                       temperature: float = 1.0) -> List[Tuple[torch.Tensor, torch.Tensor, float]]:
-    """Perform one iteration of self-play."""
-    agent = SelfPlayAgent(model, device, temperature)
-    all_game_history = []
-    
-    for _ in range(num_games):
-        game_history = play_game(agent)
-        all_game_history.extend(game_history)
-    
-    return all_game_history
+
+def play_games(model, device, games: int, max_moves: int = 160, temperature: float = 1.0,
+               opponent: Optional[Player] = None):
+    """Play `games` games at once. Without an opponent the model plays both sides.
+
+    With an opponent the model has white in every second game.
+    Returns the steps of the model and the final boards.
+    """
+    was_training = model.training
+    model.eval()
+    boards = [chess.Board() for _ in range(games)]
+    steps: List[List[Step]] = [[] for _ in boards]
+    for _ in range(max_moves):
+        live = [i for i, b in enumerate(boards) if not b.is_game_over() and not b.can_claim_fifty_moves()
+                and not b.is_repetition(3)]
+        if not live:
+            break
+        mine = [i for i in live if opponent is None or boards[i].turn == (i % 2 == 0)]
+        if mine:
+            for i, step in zip(mine, choose_moves(model, [boards[i] for i in mine], device, temperature)):
+                steps[i].append(step)
+                boards[i].push(index_to_move(step.action, boards[i]))
+        if opponent is not None:
+            for i in set(live) - set(mine):
+                boards[i].push(opponent(boards[i]))
+    for board, game in zip(boards, steps):
+        white = result_for_white(board)
+        for step in game:
+            step.result = white if step.turn == chess.WHITE else -white
+    model.train(was_training)
+    return [step for game in steps for step in game], boards
+
+
+def match(model, device, opponent: Player, games: int = 100, max_moves: int = 200, temperature: float = 0.3) -> dict:
+    """Wins, draws and losses of the model. Games that were cut count as draws."""
+    _, boards = play_games(model, device, games, max_moves, temperature, opponent)
+    count = {"wins": 0, "draws": 0, "losses": 0}
+    for i, board in enumerate(boards):
+        outcome = board.outcome(claim_draw=True)
+        if outcome is None or outcome.winner is None:
+            count["draws"] += 1
+        else:
+            count["wins" if outcome.winner == (i % 2 == 0) else "losses"] += 1
+    count["score"] = (count["wins"] + 0.5 * count["draws"]) / games
+    return count

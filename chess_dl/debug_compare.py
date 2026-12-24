@@ -8,6 +8,10 @@ Approaches:
 
 This script is intended for quick local checks on constrained machines.
 It enforces a per-approach data selection cap (default: 5GB).
+
+Nothing is trained here. `learning_score` and `estimated_elo` come from fixed
+assumptions about each approach and the amount of data. They are not measured
+playing strength.
 """
 
 from __future__ import annotations
@@ -238,7 +242,7 @@ def print_scoreboard(results: List[AlgoResult]) -> None:
         )
 
     winner = max(results, key=lambda item: (item.learning_score, item.estimated_elo))
-    print("\nWinner (debug run):", winner.name)
+    print("\nHighest assumed score (nothing was trained):", winner.name)
 
 
 def save_json_report(output_path: Path, cap_gb: float, results: List[AlgoResult]) -> None:

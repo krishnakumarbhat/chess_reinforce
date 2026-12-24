@@ -1,75 +1,55 @@
-import torch
+"""Boards and moves as numbers, always seen by the player whose turn it is."""
 import chess
-import numpy as np
-from typing import List, Tuple
+import torch
+
+UNDERPROMOTIONS = (chess.KNIGHT, chess.BISHOP, chess.ROOK)
+# 64 x 64 moves from square to square (a pawn that arrives becomes a queen),
+# then 3 smaller promotions x 8 files x 3 directions.
+POLICY_SIZE = 64 * 64 + len(UNDERPROMOTIONS) * 8 * 3
+
 
 def board_to_tensor(board: chess.Board) -> torch.Tensor:
-    """Convert a chess board to tensor representation."""
-    pieces = ['p', 'n', 'b', 'r', 'q', 'k', 'P', 'N', 'B', 'R', 'Q', 'K']
-    tensor = torch.zeros(12, 8, 8)
-    
-    for i, piece in enumerate(pieces):
-        for pos in board.pieces(chess.Piece.from_symbol(piece).piece_type, 
-                              chess.Piece.from_symbol(piece).color):
-            rank, file = chess.square_rank(pos), chess.square_file(pos)
-            tensor[i][rank][file] = 1
-    
-    return tensor.reshape(64, 12)  # Reshape to (64 squares, 12 piece channels)
+    """64 squares x 12 channels: own pieces 0 to 5, pieces of the other side 6 to 11.
+
+    For black the board is turned, so the own side always plays up the board.
+    """
+    tensor = torch.zeros(64, 12)
+    for square, piece in board.piece_map().items():
+        own = piece.color == board.turn
+        tensor[_turn(square, board.turn), piece.piece_type - 1 + (0 if own else 6)] = 1
+    return tensor
+
+
+def _turn(square: int, color: bool) -> int:
+    return square if color == chess.WHITE else chess.square_mirror(square)
+
+
+def move_to_index(move: chess.Move, turn: bool) -> int:
+    """Number of a move for the player `turn`, below POLICY_SIZE."""
+    start, end = _turn(move.from_square, turn), _turn(move.to_square, turn)
+    if move.promotion in UNDERPROMOTIONS:
+        direction = chess.square_file(end) - chess.square_file(start) + 1
+        kind = UNDERPROMOTIONS.index(move.promotion)
+        return 64 * 64 + (kind * 8 + chess.square_file(start)) * 3 + direction
+    return start * 64 + end
+
+
+def index_to_move(index: int, board: chess.Board) -> chess.Move:
+    """The move behind a number. Needs the board to know who moves and what stands there."""
+    if index >= 64 * 64:
+        rest, direction = divmod(index - 64 * 64, 3)
+        kind, file = divmod(rest, 8)
+        start, end = chess.square(file, 6), chess.square(file + direction - 1, 7)
+        return chess.Move(_turn(start, board.turn), _turn(end, board.turn), UNDERPROMOTIONS[kind])
+    start, end = divmod(index, 64)
+    move = chess.Move(_turn(start, board.turn), _turn(end, board.turn))
+    if chess.square_rank(end) == 7 and board.piece_type_at(move.from_square) == chess.PAWN:
+        move.promotion = chess.QUEEN
+    return move
+
 
 def legal_moves_mask(board: chess.Board) -> torch.Tensor:
-    """Create a mask for legal moves."""
-    mask = torch.zeros(4672)  # Maximum possible moves in chess
-    for move in board.legal_moves:
-        move_idx = move_to_index(move)
-        mask[move_idx] = 1
+    """True for every legal move."""
+    mask = torch.zeros(POLICY_SIZE, dtype=torch.bool)
+    mask[[move_to_index(move, board.turn) for move in board.legal_moves]] = True
     return mask
-
-def move_to_index(move: chess.Move) -> int:
-    """Convert a chess move to an index."""
-    from_square = move.from_square
-    to_square = move.to_square
-    promotion = move.promotion if move.promotion else 0
-    
-    # Calculate unique index for the move
-    index = from_square * 64 + to_square
-    if promotion:
-        index = 64 * 64 + (promotion - 2) * 64 * 64 + from_square * 64 + to_square
-    
-    return index
-
-def index_to_move(index: int) -> chess.Move:
-    """Convert an index back to a chess move."""
-    if index >= 64 * 64:
-        # Promotion move
-        promotion_piece = ((index - 64 * 64) // (64 * 64)) + 2
-        remaining_index = index % (64 * 64)
-        from_square = remaining_index // 64
-        to_square = remaining_index % 64
-        return chess.Move(from_square, to_square, promotion_piece)
-    else:
-        # Regular move
-        from_square = index // 64
-        to_square = index % 64
-        return chess.Move(from_square, to_square)
-
-class ReplayBuffer:
-    def __init__(self, capacity: int = 10000):
-        self.capacity = capacity
-        self.buffer: List[Tuple[torch.Tensor, torch.Tensor, float]] = []
-        self.position = 0
-        
-    def push(self, state: torch.Tensor, policy: torch.Tensor, value: float):
-        if len(self.buffer) < self.capacity:
-            self.buffer.append(None)
-        self.buffer[self.position] = (state, policy, value)
-        self.position = (self.position + 1) % self.capacity
-        
-    def sample(self, batch_size: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        batch = np.random.choice(len(self.buffer), batch_size, replace=False)
-        states, policies, values = zip(*[self.buffer[i] for i in batch])
-        return (torch.stack(states), 
-                torch.stack(policies), 
-                torch.tensor(values).float().unsqueeze(1))
-    
-    def __len__(self) -> int:
-        return len(self.buffer)
